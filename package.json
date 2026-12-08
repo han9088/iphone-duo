@@ -1,0 +1,12 @@
+{
+  "name": "iphone-duo",
+  "private": true,
+  "scripts": {
+    "build": "python scripts/prepare-assets.py && python scripts/stage-site.py",
+    "deploy": "cf deploy .cloudflare/site",
+    "preview": "cf previews deploy .cloudflare/site"
+  },
+  "devDependencies": {
+    "cf": "1.0.0-rc.9"
+  }
+}

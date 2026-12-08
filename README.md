@@ -2,8 +2,6 @@
 
 A browser-based study of foldable screen transitions, built with Three.js.
 
-[Live demo](https://iphone-duo-tawny.vercel.app/)
-
 ## Features
 
 - Only the cover half rotates; the rear-camera half stays fixed.
@@ -20,7 +18,7 @@ The application is static HTML, CSS, and JavaScript. No Node.js build step is re
 The Apple reference assets are downloaded separately. Use Python 3.12 to prepare them:
 
 ```sh
-git clone https://github.com/jadon7/iphone-duo.git
+git clone https://github.com/han9088/iphone-duo.git
 cd iphone-duo
 python3 -m venv .venv
 source .venv/bin/activate
@@ -49,26 +47,27 @@ The slider controls the fold from closed to open. The default view is fully open
 | `main.js` | Three.js scene, fold deformation, projected UI, blur, and darkening |
 | `ui.js` | Default screen layouts |
 | `style.css` | Desktop and mobile layout |
+| `package.json` | Cloudflare deploy and preview commands |
+| `.python-version` | Python version for Cloudflare builds |
+| `.github/workflows/cloudflare.yml` | Deploy `main` and branch previews from GitHub Actions |
 | `scripts/prepare-assets.py` | Download and prepare the reference assets |
-| `vercel.json` | Install and prepare assets during Vercel builds |
+| `scripts/stage-site.py` | Stage only public site files for deployment |
 | `vendor/three/` | Three.js runtime and required add-ons |
 
 ## Deploy
 
-The Vercel project is connected to this GitHub repository. Pushes to `main` publish the production site; other branches create preview deployments.
-
-`vercel.json` installs the asset tools and runs `scripts/prepare-assets.py` during each build. Git deployments therefore include the model and screen images without storing those assets in the repository.
-
-For a manual Vercel deployment:
+The site is deployed as static assets on Cloudflare Workers. The frontend needs no framework bundler; Python prepares the reference assets and stages only the files needed by the browser:
 
 ```sh
-vercel link
-vercel --prod
+npm install
+npm exec -- cf auth login
+npm run build
+npm run deploy
 ```
 
-`.vercelignore` keeps local credentials and Git metadata out of deployments while including the prepared assets.
+Run these commands with the Python 3.12 virtual environment from **Run locally** activated. The pinned [Cloudflare CLI](https://developers.cloudflare.com/cf/get-started/) supports Node.js 22.23+, 24.22+, or 26.12+. The build downloads and prepares the reference assets. The deployment creates or updates the `iphone-duo` Worker. Source files, local credentials, and the unused original USDZ package are not included in the staged site.
 
-For other static hosts, prepare the assets locally before publishing the project directory.
+GitHub Actions deploys pushes to `main` to production and other branches as Worker previews. Add a repository Actions secret named `CLOUDFLARE_API_TOKEN` with permission to deploy Workers. The workflow builds the assets and uses the Cloudflare CLI; it does not require Wrangler or a Wrangler configuration file.
 
 ## License and sources
 

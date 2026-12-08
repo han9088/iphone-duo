@@ -1,6 +1,7 @@
-.vercel
+.cloudflare
 .env*
 .DS_Store
+/node_modules/
 /assets/
 /.venv/
 __pycache__/
