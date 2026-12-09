@@ -117,9 +117,15 @@ export async function loadBloom(anisotropy, screenAspects) {
   let spinning = false;
   let speed = 0;
   let seekPreview = null;
+  let pendingSeek = null;
   let focus = -1;
   const player = document.querySelector('#album-player');
   const audio = player.querySelector('audio');
+  const fadeSeconds = .024;
+  let audioContext;
+  let gain;
+  let fadingOut;
+  let playbackRequest = 0;
   const picker = document.querySelector('#album-cards');
   const musicPlay = player.querySelector('#music-play');
   const musicPlayIcon = musicPlay.querySelector('[data-music-play]');
@@ -169,6 +175,14 @@ export async function loadBloom(anisotropy, screenAspects) {
       ]);
       artworkCache.set(record.id, images);
       if (request !== selection) return;
+      const playback = ++playbackRequest;
+      const fade = fadeOut();
+      if (fade) await fade;
+      if (playback !== playbackRequest) return;
+      if (request !== selection) {
+        if (!audio.paused && !audio.ended) rampGain(1);
+        return;
+      }
       album = record;
       artwork = images;
       audioFiles = tracks;
@@ -189,16 +203,18 @@ export async function loadBloom(anisotropy, screenAspects) {
   audio.addEventListener('playing', () => { spinning = true; });
   audio.addEventListener('waiting', () => { spinning = false; });
   audio.addEventListener('play', paintTrackList);
+  audio.addEventListener('seeked', finishSeek);
   audio.addEventListener('pause', () => {
     spinning = false;
     paintTrackList();
   });
   audio.addEventListener('ended', () => {
-    if (!audio.ended) return;
+    if (!audio.ended || fadingOut) return;
     spinning = false;
     select((active + 1) % album.tracks.length);
   });
   audio.addEventListener('error', () => {
+    pendingSeek = null;
     spinning = false;
     status.textContent = 'Could not load this track';
     paintTrackList();
@@ -308,7 +324,7 @@ export async function loadBloom(anisotropy, screenAspects) {
   }
 
   function syncProgress() {
-    const progress = seekPreview ?? Math.min(1, audio.currentTime / trackDuration());
+    const progress = seekPreview ?? pendingSeek?.progress ?? Math.min(1, audio.currentTime / trackDuration());
     state.progress = progress;
     const value = Math.round(progress * 1000);
     if (seekControl.valueAsNumber !== value) seekControl.valueAsNumber = value;
@@ -318,7 +334,9 @@ export async function loadBloom(anisotropy, screenAspects) {
     active = index;
     spinning = false;
     seekPreview = null;
+    pendingSeek = null;
     audio.pause();
+    rampGain(0, 0);
     const [, filename] = album.tracks[index];
     const file = audioFiles.get(filename);
     const previousURL = audioURL;
@@ -337,29 +355,110 @@ export async function loadBloom(anisotropy, screenAspects) {
     loadTrack(0);
   }
 
-  function select(index, toggle = false) {
-    if (index !== active) {
-      loadTrack(index);
-    } else if (toggle && !audio.paused && !audio.ended) {
-      audio.pause();
+  function unlockAudio() {
+    if (!audioContext && window.AudioContext) {
+      audioContext = new AudioContext({ latencyHint: 'playback' });
+      const output = audioContext.createGain();
+      output.gain.value = 0;
+      audioContext.createMediaElementSource(audio).connect(output).connect(audioContext.destination);
+      gain = output.gain;
+    }
+    if (audioContext && audioContext.state !== 'running') {
+      audioContext.resume().catch(() => {});
+    }
+  }
+
+  function rampGain(target, duration = fadeSeconds) {
+    if (!gain) return;
+    const now = audioContext.currentTime;
+    const current = gain.value;
+    gain.cancelScheduledValues(now);
+    gain.setValueAtTime(duration ? current : target, now);
+    if (duration) gain.linearRampToValueAtTime(target, now + duration);
+    return now + duration;
+  }
+
+  function fadeOut() {
+    if (fadingOut) return fadingOut;
+    if (audio.paused || audio.ended || audioContext?.state !== 'running') return;
+    const end = rampGain(0);
+    fadingOut = new Promise(resolve => {
+      function finish() {
+        const remaining = end - audioContext.currentTime;
+        if (remaining > 0 && audioContext.state === 'running') {
+          setTimeout(finish, remaining * 1000);
+          return;
+        }
+        fadingOut = null;
+        resolve();
+      }
+      setTimeout(finish, fadeSeconds * 1000);
+    });
+    return fadingOut;
+  }
+
+  async function pause() {
+    const request = ++playbackRequest;
+    const fade = fadeOut();
+    if (fade) await fade;
+    if (request !== playbackRequest) return;
+    audio.pause();
+    rampGain(0, 0);
+  }
+
+  async function select(index, toggle = false) {
+    if (index === active && toggle && !audio.paused && !audio.ended) {
+      await pause();
       return;
+    }
+    unlockAudio();
+    const request = ++playbackRequest;
+    if (index !== active) {
+      const fade = fadeOut();
+      if (fade) await fade;
+      if (request !== playbackRequest) return;
+      loadTrack(index);
     }
     status.textContent = '';
     if (audio.error) audio.load();
+    if (pendingSeek) pendingSeek.playback = request;
     const source = audio.src;
-    audio.play().catch(error => {
-      if (audio.src === source && error.name !== 'AbortError') {
+    audio.play().then(() => {
+      if (request === playbackRequest && !audio.paused && !pendingSeek) rampGain(1);
+    }).catch(error => {
+      if (request === playbackRequest && audio.src === source && error.name !== 'AbortError') {
         status.textContent = error.name === 'NotAllowedError' ? 'Press Play to start the music' : 'Could not play this track';
         paintTrackList();
       }
     });
   }
 
-  function seek(fraction) {
-    const progress = Math.max(0, Math.min(1, fraction));
-    if (seekPreview !== null) seekPreview = progress;
-    else audio.currentTime = progress * trackDuration();
+  function finishSeek() {
+    if (!pendingSeek?.applied || audio.seeking) return;
+    const { playback, resume } = pendingSeek;
+    pendingSeek = null;
     syncProgress();
+    if (playback !== playbackRequest || audio.ended) return;
+    if (!audio.paused) rampGain(1);
+    else if (resume) select(active);
+  }
+
+  async function seek(fraction) {
+    const progress = Math.max(0, Math.min(1, fraction));
+    if (seekPreview !== null) {
+      seekPreview = progress;
+      syncProgress();
+      return;
+    }
+    const request = { progress, playback: playbackRequest, resume: !audio.paused && !audio.ended };
+    pendingSeek = request;
+    syncProgress();
+    const fade = fadeOut();
+    if (fade) await fade;
+    if (pendingSeek !== request) return;
+    audio.currentTime = progress * trackDuration();
+    request.applied = true;
+    finishSeek();
   }
 
   paintOuter();
@@ -370,7 +469,7 @@ export async function loadBloom(anisotropy, screenAspects) {
     state,
     textures,
     get albumVersion() { return albumVersion; },
-    pause() { audio.pause(); },
+    pause,
     setArtwork(kind, image) {
       if (kind === 'outer') paintOuter(image);
       else paintInner(image);
