@@ -102,9 +102,9 @@ export async function loadBloom(anisotropy, screenAspects) {
     return result;
   }
 
-  const coverArt = canvasFor(Math.round(1304 * screenAspects.outer), 1304);
-  const discArt = canvasFor(896, 896);
-  const innerArt = canvasFor(2 * Math.round(630 * screenAspects.inner), 1260);
+  const coverArt = canvasFor(Math.round(1536 * screenAspects.outer), 1536);
+  const discArt = canvasFor(1280, 1280);
+  const innerArt = canvasFor(2 * Math.round(768 * screenAspects.inner), 1536);
   const innerBase = canvasFor(innerArt.canvas.width, innerArt.canvas.height);
   const textures = {
     outer: texture(coverArt.canvas),
@@ -118,10 +118,13 @@ export async function loadBloom(anisotropy, screenAspects) {
   let speed = 0;
   let seekPreview = null;
   let pendingSeek = null;
+  let pausedTrack = null;
   let focus = -1;
   const player = document.querySelector('#album-player');
   const audio = player.querySelector('audio');
   const fadeSeconds = .024;
+  let nativeVolume;
+  let volumeRamp = 0;
   let audioContext;
   let gain;
   let fadingOut;
@@ -232,16 +235,18 @@ export async function loadBloom(anisotropy, screenAspects) {
       paintTitle(coverArt, album.title, .56, .225, .144);
     } else {
       coverArt.drawImage(artwork.outer, 0, 0, width, height);
+      if (artwork.original) {
+        paintTitle(coverArt, album.title, .57, .225, .144);
+        paintTitle(coverArt, 'Troye Sivan', .57, .299, .045);
+      }
     }
-    if (photo || !artwork.original) {
-      coverArt.drawImage(outerPlastic, 0, 0, width, height);
-    }
+    coverArt.drawImage(outerPlastic, 0, 0, width, height);
     textures.outer.needsUpdate = true;
   }
 
   function paintSpread(context, image) {
     const { width, height } = context.canvas;
-    const fold = reference.fold - reference.left;
+    const fold = image.width * (reference.fold - reference.left) / (reference.right - reference.left);
     const pageWidth = width / 2;
     // Normalize the photographed seam to the center of the model's equal-width leaves.
     context.drawImage(image, 0, 0, fold, image.height, 0, 0, pageWidth, height);
@@ -258,6 +263,10 @@ export async function loadBloom(anisotropy, screenAspects) {
       if (artwork.original) paintSpread(innerBase, artwork.inner);
       else innerBase.drawImage(artwork.inner, 0, 0, width, height);
       discArt.drawImage(artwork.disc, 0, 0, discArt.canvas.width, discArt.canvas.height);
+      if (artwork.original) {
+        paintTitle(discArt, album.title, .50, .148, .125);
+        paintTitle(discArt, 'Troye Sivan', .50, .238, .039);
+      }
     }
     if (photo || !artwork.original) paintSpread(innerBase, innerPlastic);
     textures.disc.needsUpdate = true;
@@ -320,11 +329,13 @@ export async function loadBloom(anisotropy, screenAspects) {
   }
 
   function trackDuration() {
+    if (pausedTrack) return pausedTrack.duration;
     return Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : album.tracks[active][2];
   }
 
   function syncProgress() {
-    const progress = seekPreview ?? pendingSeek?.progress ?? Math.min(1, audio.currentTime / trackDuration());
+    const time = pausedTrack?.time ?? audio.currentTime;
+    const progress = seekPreview ?? pendingSeek?.progress ?? Math.min(1, time / trackDuration());
     state.progress = progress;
     const value = Math.round(progress * 1000);
     if (seekControl.valueAsNumber !== value) seekControl.valueAsNumber = value;
@@ -335,6 +346,7 @@ export async function loadBloom(anisotropy, screenAspects) {
     spinning = false;
     seekPreview = null;
     pendingSeek = null;
+    pausedTrack = null;
     audio.pause();
     rampGain(0, 0);
     const [, filename] = album.tracks[index];
@@ -356,6 +368,13 @@ export async function loadBloom(anisotropy, screenAspects) {
   }
 
   function unlockAudio() {
+    if (nativeVolume === undefined) {
+      const volume = audio.volume;
+      audio.volume = .5;
+      nativeVolume = audio.volume === .5;
+      audio.volume = nativeVolume ? 0 : volume;
+    }
+    if (nativeVolume) return;
     if (!audioContext && window.AudioContext) {
       audioContext = new AudioContext({ latencyHint: 'playback' });
       const output = audioContext.createGain();
@@ -363,12 +382,24 @@ export async function loadBloom(anisotropy, screenAspects) {
       audioContext.createMediaElementSource(audio).connect(output).connect(audioContext.destination);
       gain = output.gain;
     }
-    if (audioContext && audioContext.state !== 'running') {
-      audioContext.resume().catch(() => {});
+    audioContext?.resume().catch(() => {});
+  }
+
+  async function rampNativeVolume(target, duration) {
+    const request = ++volumeRamp;
+    const start = audio.volume;
+    const startedAt = performance.now();
+    while (request === volumeRamp) {
+      const ratio = duration ? Math.min(1, (performance.now() - startedAt) / duration) : 1;
+      const eased = ratio * ratio * (3 - 2 * ratio);
+      audio.volume = start + (target - start) * eased;
+      if (ratio === 1 || start === target) return;
+      await new Promise(resolve => setTimeout(resolve, 4));
     }
   }
 
   function rampGain(target, duration = fadeSeconds) {
+    if (nativeVolume) return rampNativeVolume(target, duration ? 40 : 0);
     if (!gain) return;
     const now = audioContext.currentTime;
     const current = gain.value;
@@ -380,7 +411,12 @@ export async function loadBloom(anisotropy, screenAspects) {
 
   function fadeOut() {
     if (fadingOut) return fadingOut;
-    if (audio.paused || audio.ended || audioContext?.state !== 'running') return;
+    if (audio.paused || audio.ended) return;
+    if (nativeVolume) {
+      fadingOut = rampGain(0).finally(() => { fadingOut = null; });
+      return fadingOut;
+    }
+    if (audioContext?.state !== 'running') return;
     const end = rampGain(0);
     fadingOut = new Promise(resolve => {
       function finish() {
@@ -401,9 +437,18 @@ export async function loadBloom(anisotropy, screenAspects) {
     const request = ++playbackRequest;
     const fade = fadeOut();
     if (fade) await fade;
-    if (request !== playbackRequest) return;
+    if (request !== playbackRequest || !audio.src) return;
+    pausedTrack = { source: audio.src, time: audio.currentTime, duration: trackDuration() };
+    if (pendingSeek?.applied) pendingSeek = null;
     audio.pause();
     rampGain(0, 0);
+    // Release the media pipeline during pause while keeping the track's position.
+    audio.removeAttribute('src');
+    audio.load();
+    audioContext?.suspend().catch(() => {});
+    spinning = false;
+    paintTrackList();
+    syncProgress();
   }
 
   async function select(index, toggle = false) {
@@ -420,7 +465,14 @@ export async function loadBloom(anisotropy, screenAspects) {
       loadTrack(index);
     }
     status.textContent = '';
-    if (audio.error) audio.load();
+    if (pausedTrack) {
+      const { source, time } = pausedTrack;
+      pausedTrack = null;
+      audio.src = source;
+      audio.currentTime = time;
+    } else if (audio.error) {
+      audio.load();
+    }
     if (pendingSeek) pendingSeek.playback = request;
     const source = audio.src;
     audio.play().then(() => {
@@ -456,7 +508,14 @@ export async function loadBloom(anisotropy, screenAspects) {
     const fade = fadeOut();
     if (fade) await fade;
     if (pendingSeek !== request) return;
-    audio.currentTime = progress * trackDuration();
+    const time = progress * trackDuration();
+    if (pausedTrack) {
+      pausedTrack.time = time;
+      pendingSeek = null;
+      syncProgress();
+      return;
+    }
+    audio.currentTime = time;
     request.applied = true;
     finishSeek();
   }

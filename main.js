@@ -19,7 +19,6 @@ const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(32, 1, .1, 250);
 camera.position.set(0, 0, 40);
 const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
-renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
 renderer.setClearColor(0xf6f6f3, 0);
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.18;
@@ -281,6 +280,8 @@ function resize() {
   const { paddingTop, paddingBottom } = getComputedStyle(viewport);
   const frameTop = parseFloat(paddingTop);
   const frameHeight = Math.max(2, Math.round(height - frameTop - parseFloat(paddingBottom)));
+  // Use denser displays without letting large windows dominate the render budget.
+  renderer.setPixelRatio(Math.min(devicePixelRatio, 3, Math.sqrt(8_000_000 / (width * height))));
   renderer.setSize(width, height);
   fitCamera(camera, width, frameHeight, bloomEnabled
     ? Math.min(width / 18.25, frameHeight / 14.1, 46)
@@ -387,7 +388,11 @@ vec3 screenColor() {
   float blurGradient = clamp(edge, 0.0, 1.0);
   float darkenGradient = clamp((edge - 0.2) / 0.8, 0.0, 1.0);
   float effect = motion * pow(darkenGradient, 1.35);
-  float radius = 72.0 * motion * pow(blurGradient, 1.35);
+  #ifdef PLAYER_UI
+    float radius = (0.009 / uiPixel.y) * motion * pow(blurGradient, 1.35);
+  #else
+    float radius = 72.0 * motion * pow(blurGradient, 1.35);
+  #endif
   vec2 aa = max(fwidth(sourceUV), uiPixel * 0.5);
   vec2 dx = dFdx(sourceUV) / uiPixel;
   vec2 dy = dFdy(sourceUV) / uiPixel;

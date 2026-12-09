@@ -4,7 +4,7 @@ import {
 } from 'three';
 import { discFit } from './inner-layout.js';
 
-function reflectiveBack(radius, printInner) {
+function reflectiveBack(radius, printInner, printOuter) {
   const material = new MeshStandardMaterial({ color: 0xc8d1dc, metalness: .97, roughness: .09 });
   material.onBeforeCompile = shader => {
     const varyings = `
@@ -23,10 +23,10 @@ function reflectiveBack(radius, printInner) {
         // Groove spacing maps the radial component of each diffraction order to wavelength.
         vec3 path = eye + light;
         float across = abs(dot(path, normalize(vDiscRadial)));
-        float along = dot(path, normalize(vDiscTangent)) * 5.4;
+        float along = dot(path, normalize(vDiscTangent)) * 6.4;
         vec3 wavelengths = vec3(0.635, 0.535, 0.455);
-        vec3 first = (1.6 * across - wavelengths) / 0.056;
-        vec3 second = (0.8 * across - wavelengths) / 0.056;
+        vec3 first = (1.6 * across - wavelengths) / 0.043;
+        vec3 second = (0.8 * across - wavelengths) / 0.043;
         vec3 spectrum = exp(-first * first) + 0.74 * exp(-second * second);
         return spectrum * exp(-along * along) * smoothstep(-0.04, 0.28, dot(normal, light));
       }
@@ -34,7 +34,7 @@ function reflectiveBack(radius, printInner) {
     `).replace('#include <opaque_fragment>', `
       float radius = length(vDiscPosition);
       float dataArea = smoothstep(${printInner / radius + .025}, ${printInner / radius + .048}, radius)
-        * (1.0 - smoothstep(0.975, 0.99, radius));
+        * (1.0 - smoothstep(${printOuter / radius - .018}, ${printOuter / radius}, radius));
       float track = radius * 280.0;
       float grooves = cos(track) * (1.0 - smoothstep(0.4, 2.0, fwidth(track)));
       vec3 eye = normalize(vViewPosition);
@@ -54,11 +54,31 @@ function reflectiveBack(radius, printInner) {
   return material;
 }
 
+function clearPolycarbonate() {
+  const material = new MeshPhysicalMaterial({
+    color: 0xe5edf5, roughness: .16, clearcoat: 1, clearcoatRoughness: .12,
+    opacity: .11, transparent: true, depthWrite: false,
+  });
+  material.onBeforeCompile = shader => {
+    shader.fragmentShader = shader.fragmentShader.replace('#include <opaque_fragment>', `
+      float grazing = 1.0 - clamp(dot(normal, normalize(vViewPosition)), 0.0, 1.0);
+      float glint = min(length(totalSpecular) * 0.17, 0.18);
+      diffuseColor.a += 0.38 * grazing * grazing + glint;
+      #include <opaque_fragment>
+    `);
+  };
+  return material;
+}
+
 export function addDisc(parent, bloom, frame, depth) {
   const radius = discFit.radius * frame.z;
-  const hole = radius * .11;
+  const hole = radius * .125;
   const printInner = discFit.hub * frame.z;
+  const printOuter = radius * .976;
   const thickness = .075;
+  const surface = thickness / 2;
+  const bevel = thickness * .3;
+  const segments = 160;
   const pivot = new Group();
   const seat = new Vector3(frame.x + discFit.x * frame.z, frame.y + (1 - discFit.y) * frame.w, depth);
   const seatAspect = frame.w / (frame.z * discFit.aspect);
@@ -67,28 +87,36 @@ export function addDisc(parent, bloom, frame, depth) {
   pivot.scale.copy(seatScale);
   parent.add(pivot);
 
-  const ring = new RingGeometry(printInner, radius, 160);
+  const ring = new RingGeometry(printInner, printOuter, segments);
+  const { position, uv } = ring.attributes;
+  // Keep the texture registered to the whole disc as the clear rim trims the print.
+  for (let i = 0; i < uv.count; i++) {
+    uv.setXY(i, .5 + position.getX(i) / (2 * radius), .5 + position.getY(i) / (2 * radius));
+  }
   const front = new Mesh(ring, new MeshBasicMaterial({ map: bloom.textures.disc, toneMapped: false }));
-  const back = new Mesh(ring, reflectiveBack(radius, printInner));
-  front.position.z = thickness / 2;
-  back.position.z = -thickness / 2;
+  const back = new Mesh(ring, reflectiveBack(radius, printInner, printOuter));
+  front.position.z = surface;
+  back.position.z = -surface;
   back.rotation.y = Math.PI;
-  const surface = thickness / 2;
-  const raisedRim = surface + .032;
+
+  const ridge = radius * .209;
+  const raisedRim = surface + .028;
+  const wallHalfHeight = surface - bevel;
+  const hubFace = [
+    [printInner, surface], [ridge + 2 * bevel, surface], [ridge + bevel, raisedRim],
+    [ridge - bevel, raisedRim], [ridge - 2 * bevel, surface], [hole + bevel, surface], [hole, wallHalfHeight],
+  ];
   const hubProfile = [
-    [hole, -.018], [hole + .03, -surface], [hole + .07, -raisedRim],
-    [hole + .12, -raisedRim], [hole + .17, -surface], [printInner, -surface],
-    [printInner, surface], [hole + .17, surface], [hole + .12, raisedRim],
-    [hole + .07, raisedRim], [hole + .03, surface], [hole, .018], [hole, -.018],
-  ].map(([radius, height]) => new Vector2(radius, height));
-  const hub = new Mesh(new LatheGeometry(hubProfile, 128), new MeshPhysicalMaterial({
-    color: 0xdce8f7, roughness: .21, clearcoat: 1, clearcoatRoughness: .09,
-    opacity: .4, transparent: true, depthWrite: false,
-  }));
-  hub.rotation.x = Math.PI / 2;
-  const rim = new Mesh(new CylinderGeometry(radius, radius, thickness, 160, 1, true),
-    new MeshStandardMaterial({ color: 0xaab7c6, metalness: .7, roughness: .28 }));
-  rim.rotation.x = Math.PI / 2;
+    ...hubFace.map(([r, height]) => [r, -height]).reverse(), ...hubFace, [hole, -wallHalfHeight],
+  ].map(([r, height]) => new Vector2(r, height));
+  const rimProfile = [
+    [printOuter, -surface], [radius - bevel, -surface], [radius, -wallHalfHeight],
+    [radius, wallHalfHeight], [radius - bevel, surface], [printOuter, surface],
+  ].map(([r, height]) => new Vector2(r, height));
+  const plastic = clearPolycarbonate();
+  const hub = new Mesh(new LatheGeometry(hubProfile, segments), plastic);
+  const rim = new Mesh(new LatheGeometry(rimProfile, segments), plastic);
+  hub.rotation.x = rim.rotation.x = Math.PI / 2;
   pivot.add(front, back, hub, rim);
 
   // The hub and the edge are still easy to grab with a fingertip.
@@ -143,12 +171,11 @@ export function addDisc(parent, bloom, frame, depth) {
       }
       camera.updateMatrixWorld();
       camera.getViewBounds(inspectionDistance, viewMin, viewMax);
-      const rightEdge = viewMax.x * .96;
-      const x = Math.min(1.78, rightEdge * .65);
+      const nearestEdge = Math.min(-viewMin.x, viewMax.x, -viewMin.y, viewMax.y) * .96;
       // Leave enough room for the rim to stay in view as the disc tilts toward the camera.
-      const maxRadius = (rightEdge - x) / Math.hypot(1, rightEdge / inspectionDistance);
+      const maxRadius = nearestEdge / Math.hypot(1, nearestEdge / inspectionDistance);
       inspectionScale.setScalar(Math.min(.24, maxRadius / radius));
-      inspectionPosition.set(x, .64, -inspectionDistance).applyMatrix4(camera.matrixWorld);
+      inspectionPosition.set(0, 0, -inspectionDistance).applyMatrix4(camera.matrixWorld);
       pivot.position.lerpVectors(seat, inspectionPosition, amount);
       pivot.scale.lerpVectors(seatScale, inspectionScale, amount);
       facing.copy(camera.quaternion).multiply(inspectionRotation);
