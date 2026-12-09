@@ -2,11 +2,19 @@ import * as THREE from 'three';
 import { USDLoader } from 'three/addons/loaders/USDLoader.js';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { prepareFlexibleScreen } from './fold.js';
 import { loadDefaultUIs } from './ui.js';
+import { bindArtworkPicker, loadBloom } from './bloom/player.js';
+import { addBloomGeometry } from './bloom/scene.js';
+import { bindBloomInteraction } from './bloom/interaction.js';
+import { layout } from './bloom/inner-layout.js';
 
 const viewport = document.querySelector('#viewport');
 const slider = document.querySelector('#angle');
 const play = document.querySelector('#play');
+const compare = document.querySelector('#compare');
+const resetView = document.querySelector('#reset-view');
+const discControl = document.querySelector('#disc-control');
 const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(32, 1, .1, 250);
 camera.position.set(0, 0, 40);
@@ -29,18 +37,26 @@ scene.add(key);
 const rim = new THREE.DirectionalLight(0xe8edf5, 2);
 rim.position.set(15, 5, -15);
 scene.add(rim);
+const hingeDepth = .275454;
+const innerDepth = .24948;
 const controls = new OrbitControls(camera, renderer.domElement);
 controls.enableDamping = true;
 controls.enablePan = false;
 controls.minDistance = 21;
 controls.maxDistance = 65;
-controls.target.set(0, 0, .275454);
+controls.target.set(0, 0, hingeDepth);
 controls.update();
+controls.saveState();
 const phone = new THREE.Group();
 scene.add(phone);
+const cover = new THREE.Group();
+cover.position.z = hingeDepth;
+phone.add(cover);
+const foldScreens = [];
 const bend = { value: 0 };
+let bloomEnabled = true;
 let angle = 180;
-let playing = false;
+let foldPlaying = false;
 let phase = 0;
 let transition = null;
 let ready = false;
@@ -48,29 +64,38 @@ const screens = {};
 const uiReferenceEye = new THREE.Vector3(0, 0, 40);
 const innerUIFrame = new THREE.Vector4(-7.89935, .34562 - 5.8974, 15.7987, 11.1035);
 const outerUIFrame = new THREE.Vector4(.23396, .27173 - 5.8974, 7.73936, 11.2513)
-  .multiplyScalar((uiReferenceEye.z - .24948) / (uiReferenceEye.z - .825538));
-const defaultUIs = await loadDefaultUIs();
-let uiTheme = 'wallpaper';
+  .multiplyScalar((uiReferenceEye.z - innerDepth) / (uiReferenceEye.z - .825538));
+const anisotropy = renderer.capabilities.getMaxAnisotropy();
+const [defaultUIs, bloom] = await Promise.all([loadDefaultUIs(), loadBloom(anisotropy, {
+  inner: innerUIFrame.z / innerUIFrame.w,
+  outer: outerUIFrame.z / outerUIFrame.w,
+})]);
+bindArtworkPicker(bloom);
+const bloomProgress = { value: bloom.state.progress };
+let discAlbumVersion = bloom.albumVersion;
+let bloomGeometry;
+let uiTheme = 'bloom';
 const uiCanvas = document.createElement('canvas');
 uiCanvas.width = 1600;
 uiCanvas.height = 1125;
 const uiTexture = new THREE.CanvasTexture(uiCanvas);
 uiTexture.colorSpace = THREE.SRGBColorSpace;
-uiTexture.anisotropy = renderer.capabilities.getMaxAnisotropy();
+uiTexture.anisotropy = anisotropy;
 for (const kind of ['inner', 'outer']) {
   const defaultTextures = {};
   for (const [theme, canvases] of Object.entries(defaultUIs)) {
     const texture = new THREE.CanvasTexture(canvases[kind]);
     texture.colorSpace = THREE.SRGBColorSpace;
-    texture.anisotropy = renderer.capabilities.getMaxAnisotropy();
+    texture.anisotropy = anisotropy;
     defaultTextures[theme] = texture;
   }
-  const material = new THREE.MeshBasicMaterial({ map: defaultTextures[uiTheme], toneMapped: false });
+  const material = new THREE.MeshBasicMaterial({ map: defaultTextures.wallpaper, toneMapped: false });
   screens[kind] = {
     material, defaultTextures,
+    bloomMaterial: new THREE.MeshBasicMaterial({ map: bloom.textures[kind], toneMapped: false }),
     frame: { value: (kind === 'inner' ? innerUIFrame : outerUIFrame).clone() },
     gradient: { value: new THREE.Vector2(kind === 'inner' ? .5 : 0, kind === 'inner' ? 0 : 1) },
-    pixel: { value: new THREE.Vector2(1 / defaultUIs[uiTheme][kind].width, 1 / defaultUIs[uiTheme][kind].height) },
+    pixel: { value: new THREE.Vector2() },
   };
 }
 const uiInput = document.querySelector('#ui-upload');
@@ -95,9 +120,8 @@ uiInput.addEventListener('change', async () => {
       screen.frame.value.copy(innerUIFrame);
       screen.gradient.value.set(.5, kind === 'inner' ? 0 : 1);
     }
-    uiTheme = 'custom';
-    document.querySelectorAll('[data-ui-theme]').forEach(button => button.setAttribute('aria-selected', String(button.dataset.uiTheme === uiTheme)));
-    setPlaying(false);
+    setTheme('custom');
+    setFoldPlaying(false);
     transition = { from: angle, to: 180, elapsed: 0 };
   } catch {
     alert('Unable to read this image. Choose a PNG, JPG, or WebP file.');
@@ -114,19 +138,38 @@ function showDefaultUI() {
     screen.frame.value.copy(kind === 'inner' ? innerUIFrame : outerUIFrame);
     screen.gradient.value.set(kind === 'inner' ? .5 : 0, kind === 'inner' ? 0 : 1);
   }
+}
+function setTheme(theme) {
+  uiTheme = theme;
+  bloomEnabled = theme === 'bloom';
+  bloomGeometry.group.visible = bloomEnabled;
+  for (const screen of Object.values(screens)) {
+    screen.mesh.material = bloomEnabled ? screen.bloomMaterial : screen.material;
+  }
+  document.querySelector('#artwork-picker').open = false;
+  document.body.dataset.theme = theme;
   document.querySelectorAll('[data-ui-theme]').forEach(button => button.setAttribute('aria-selected', String(button.dataset.uiTheme === uiTheme)));
+  document.querySelector('#bloom-keyboard').hidden = !bloomEnabled;
+  document.querySelector('#album-player').hidden = !bloomEnabled;
+  if (!bloomEnabled && theme !== 'custom') showDefaultUI();
+  if (!bloomEnabled) {
+    bloom.pause();
+    bloomGeometry.disc.reset();
+    setComparison(false);
+  }
+  setAngle(angle);
+  resize();
 }
 document.querySelectorAll('[data-ui-theme]').forEach(button => button.addEventListener('click', () => {
   if (button.dataset.uiTheme === 'custom') {
     uiInput.click();
     return;
   }
-  uiTheme = button.dataset.uiTheme;
-  showDefaultUI();
+  setTheme(button.dataset.uiTheme);
 }));
 
-function setPlaying(value) {
-  playing = value;
+function setFoldPlaying(value) {
+  foldPlaying = value;
   document.querySelector('#pause-icon').toggleAttribute('hidden', !value);
   document.querySelector('#play-icon').toggleAttribute('hidden', value);
   play.setAttribute('aria-label', value ? 'Pause animation' : 'Play animation');
@@ -135,29 +178,149 @@ function setAngle(value) {
   angle = value;
   slider.value = value;
   slider.style.setProperty('--progress', `${value / 1.8}%`);
-  bend.value = (180 - value) / 180 * Math.PI;
+  applyFold((180 - value) / 180 * Math.PI);
   screens.outer.material.color.setScalar(value >= 180 ? 0 : 1);
+  const center = bloomEnabled ? 3.91 * (1 - Math.max(0, Math.cos(bend.value))) : 0;
+  camera.position.x += center - controls.target.x;
+  controls.target.x = center;
+  syncDiscControl();
+}
+function applyFold(rotation) {
+  if (rotation === bend.value) return;
+  bend.value = rotation;
+  cover.rotation.y = rotation;
+  for (const foldScreen of foldScreens) foldScreen(rotation);
+  bloomGeometry.setFold(rotation);
 }
 play.addEventListener('click', () => {
   transition = null;
-  if (!playing) phase = 1.2 + Math.acos(2 * angle / 180 - 1) / Math.PI * 3.1;
-  setPlaying(!playing);
+  if (!foldPlaying) phase = 1.2 + Math.acos(2 * angle / 180 - 1) / Math.PI * 3.1;
+  setFoldPlaying(!foldPlaying);
 });
 slider.addEventListener('input', () => {
   transition = null;
-  setPlaying(false);
+  setFoldPlaying(false);
   setAngle(Number(slider.value));
 });
+const closedCamera = new THREE.PerspectiveCamera(32, 1, .1, 250);
+closedCamera.position.set(3.91, 0, 40);
+const openCamera = new THREE.PerspectiveCamera(32, 1, .1, 250);
+openCamera.position.z = 40;
+let width = 0, height = 0;
+let closedView, openView;
+let comparing = false;
+
+function setComparison(value) {
+  const wasComparing = comparing;
+  comparing = value;
+  compare.setAttribute('aria-pressed', String(value));
+  compare.textContent = value ? '退出对比' : '对比';
+  if (ready) {
+    compare.disabled = !bloomEnabled;
+    play.disabled = slider.disabled = value;
+    syncDiscControl();
+  }
+  controls.enabled = !value;
+  if (value) {
+    transition = null;
+    setFoldPlaying(false);
+    applyFold(0);
+  } else if (wasComparing) {
+    setAngle(angle);
+  }
+}
+compare.addEventListener('click', () => setComparison(!comparing));
+resetView.addEventListener('click', () => {
+  transition = null;
+  setFoldPlaying(false);
+  setComparison(false);
+  bloomGeometry.disc.reset();
+  setAngle(180);
+
+  // Clear any remaining drag inertia before restoring the saved camera.
+  controls.enableDamping = false;
+  controls.update();
+  controls.reset();
+  controls.enableDamping = true;
+});
+
+function syncDiscControl() {
+  const { ejected } = bloomGeometry.disc;
+  discControl.classList.toggle('is-ejected', ejected);
+  const label = ejected ? '放回光盘' : '取出光盘';
+  if (discControl.textContent !== label) discControl.textContent = label;
+  discControl.toggleAttribute('disabled', !bloomEnabled || (!ejected && !comparing && angle <= 15));
+}
+function toggleDisc() {
+  bloomGeometry.disc.toggle();
+  syncDiscControl();
+}
+discControl.addEventListener('click', toggleDisc);
+discControl.addEventListener('keydown', event => {
+  const { disc } = bloomGeometry;
+  if (!disc.ejected) return;
+  const direction = { ArrowLeft: [-15, 0], ArrowRight: [15, 0], ArrowUp: [0, -15], ArrowDown: [0, 15] }[event.key];
+  if (!direction) return;
+  event.preventDefault();
+  disc.rotate(...direction);
+});
+document.addEventListener('keydown', event => {
+  if (event.key !== 'Escape' || event.defaultPrevented || !bloomEnabled || !bloomGeometry?.disc.ejected) return;
+  toggleDisc();
+});
+
+function fitCamera(viewCamera, viewWidth, viewHeight, pixelsPerUnit) {
+  viewCamera.aspect = viewWidth / viewHeight;
+  viewCamera.fov = THREE.MathUtils.radToDeg(2 * Math.atan(viewHeight / pixelsPerUnit / 2 / 40));
+  viewCamera.updateProjectionMatrix();
+}
 function resize() {
-  const { width, height } = viewport.getBoundingClientRect();
+  width = viewport.clientWidth;
+  height = viewport.clientHeight;
+  if (!width || !height) return;
+  const { paddingTop, paddingBottom } = getComputedStyle(viewport);
+  const frameTop = parseFloat(paddingTop);
+  const frameHeight = Math.max(2, Math.round(height - frameTop - parseFloat(paddingBottom)));
   renderer.setSize(width, height);
-  camera.aspect = width / height;
-  const pixelsPerUnit = Math.min(width / 25, height / 17, 37);
-  camera.fov = THREE.MathUtils.radToDeg(2 * Math.atan(height / pixelsPerUnit / 2 / 40));
-  camera.updateProjectionMatrix();
+  fitCamera(camera, width, frameHeight, bloomEnabled
+    ? Math.min(width / 18.25, frameHeight / 14.1, 46)
+    : Math.min(width / 25, frameHeight / 17, 37));
+  // Expand the framed view to the full canvas while keeping the original center and scale.
+  camera.setViewOffset(width, frameHeight, 0, -frameTop, width, height);
+  if (width < 680) {
+    const split = Math.round(frameHeight * .49);
+    closedView = { x: 0, y: frameTop, width, height: split };
+    openView = { x: 0, y: frameTop + split, width, height: frameHeight - split };
+  } else {
+    const split = Math.round(width * .405);
+    const left = Math.round(width * .037);
+    closedView = { x: left, y: frameTop, width: split - left, height: frameHeight };
+    openView = { x: split, y: frameTop, width: Math.round(width * .51), height: frameHeight };
+  }
+  const pairScale = Math.min(closedView.width / 9.8, openView.width / 17.2,
+    closedView.height / 12.25, openView.height / 12.25, 45.3);
+  fitCamera(closedCamera, closedView.width, closedView.height, pairScale);
+  fitCamera(openCamera, openView.width, openView.height, pairScale);
 }
 new ResizeObserver(resize).observe(viewport);
 
+bindBloomInteraction(renderer.domElement, bloom, {
+  hingeDepth,
+  innerDepth,
+  innerFrame: innerUIFrame,
+  referenceEye: uiReferenceEye,
+  toggleDisc,
+  getView() {
+    if (!ready || !bloomEnabled) return null;
+    const state = comparing
+      ? { view: openView, camera: openCamera, bend: 0 }
+      : { view: { x: 0, y: 0, width, height }, camera, bend: bend.value };
+    return { ...state, disc: bloomGeometry.disc, discOccluders: [cover, screens.inner.mesh] };
+  },
+});
+
+const seekAspect = innerUIFrame.z / (2 * innerUIFrame.w);
+const seekColor = new THREE.Color(layout.seekLineColor);
 const screenShader = `
 uniform float foldAngle;
 uniform vec2 uiPixel;
@@ -165,9 +328,36 @@ uniform vec4 uiFrame;
 uniform vec2 uiGradient;
 uniform vec3 uiReferenceEye;
 varying vec3 vUIPosition;
+
+#if defined(PLAYER_UI) && defined(INNER_UI)
+  uniform float bloomProgress;
+#endif
+
+vec3 sampleScreen(vec2 uv, float lod, vec2 aa) {
+  vec3 color = textureLod(map, clamp(uv, vec2(0.0), vec2(1.0)), lod).rgb;
+  #if defined(PLAYER_UI) && defined(INNER_UI)
+    // Sample the control with the artwork so it shares the projection and blur.
+    vec2 point = vec2(uv.x * 2.0, (uv.y - ${1 - layout.seekY}) / ${seekAspect});
+    vec2 footprint = max(aa, uiPixel * exp2(lod));
+    float feather = 0.5 * max(footprint.x * 2.0, footprint.y / ${seekAspect});
+    if (abs(point.y) <= ${layout.seekThumbRadius} + feather) {
+      const float left = ${layout.seekLeft};
+      const float right = ${layout.seekRight};
+      float lineEnd = max(left - point.x, point.x - right);
+      const float halfLine = ${layout.seekLineHeight / 2};
+      float line = smoothstep(-feather, feather, point.y + halfLine)
+        - smoothstep(-feather, feather, point.y - halfLine);
+      float thumb = length(point - vec2(mix(left, right, bloomProgress), 0.0)) - ${layout.seekThumbRadius};
+      color = mix(color, vec3(${seekColor.r}, ${seekColor.g}, ${seekColor.b}), line * (1.0 - smoothstep(-feather, feather, lineEnd)));
+      color = mix(color, vec3(1.0), 1.0 - smoothstep(-feather, feather, thumb));
+    }
+  #endif
+  return color;
+}
+
 vec3 screenColor() {
   // Intersect the fixed front-view ray with the unfolded inner-screen plane.
-  float depth = (0.24948 - uiReferenceEye.z) / (vUIPosition.z - uiReferenceEye.z);
+  float depth = (${innerDepth} - uiReferenceEye.z) / (vUIPosition.z - uiReferenceEye.z);
   vec2 projected = uiReferenceEye.xy + (vUIPosition.xy - uiReferenceEye.xy) * depth;
   vec2 sourceUV = (projected - uiFrame.xy) / uiFrame.zw;
   #ifdef INNER_UI
@@ -175,13 +365,22 @@ vec3 screenColor() {
   #else
     // Anchor the image to the projected hinge-side edge of the outer screen.
     float c = cos(foldAngle), s = sin(foldAngle);
-    vec2 hingeEdge = vec2(-0.23396, -0.27463 - 0.275454);
+    vec2 hingeEdge = vec2(-0.23396, -0.27463 - ${hingeDepth});
     vec2 foldedEdge = vec2(c * hingeEdge.x + s * hingeEdge.y,
-      -s * hingeEdge.x + c * hingeEdge.y + 0.275454);
-    float edgeDepth = (0.24948 - uiReferenceEye.z) / (foldedEdge.y - uiReferenceEye.z);
+      -s * hingeEdge.x + c * hingeEdge.y + ${hingeDepth});
+    float edgeDepth = (${innerDepth} - uiReferenceEye.z) / (foldedEdge.y - uiReferenceEye.z);
     float anchorX = uiReferenceEye.x + (foldedEdge.x - uiReferenceEye.x) * edgeDepth;
     sourceUV.x = uiGradient.x + (projected.x - anchorX) / uiFrame.z;
     float progress = clamp((3.141592654 - foldAngle) / 1.570796327, 0.0, 1.0);
+  #endif
+  #ifdef PLAYER_UI
+    vec3 artwork = texture2D(map, vMapUv).rgb;
+    if (progress <= 0.0) return artwork;
+    #ifdef INNER_UI
+      if (vMapUv.x >= 0.5) return artwork;
+    #else
+      sourceUV = mix(vMapUv, sourceUV, smoothstep(0.0, 0.06, progress));
+    #endif
   #endif
   float edge = (sourceUV.x - uiGradient.x) / (uiGradient.y - uiGradient.x);
   float motion = smoothstep(0.0, 1.0, progress);
@@ -195,7 +394,7 @@ vec3 screenColor() {
   float baseLod = log2(max(1.0, max(length(dx), length(dy))));
   vec2 coverage = smoothstep(-aa, aa, sourceUV)
     * (1.0 - smoothstep(vec2(1.0) - aa, vec2(1.0) + aa, sourceUV));
-  vec3 color = textureLod(map, clamp(sourceUV, vec2(0.0), vec2(1.0)), baseLod).rgb * coverage.x * coverage.y;
+  vec3 color = sampleScreen(sourceUV, baseLod, aa) * coverage.x * coverage.y;
   if (radius > 0.0) {
     // Use the same mip level at zero blur, then increase it continuously.
     float lod = max(baseLod, log2(max(1.0, radius)));
@@ -209,7 +408,7 @@ vec3 screenColor() {
         // Blur the image and its coverage together so color spreads into the black margin.
         vec2 coverage = smoothstep(-footprint, footprint, sampleUV)
           * (1.0 - smoothstep(vec2(1.0) - footprint, vec2(1.0) + footprint, sampleUV));
-        color += textureLod(map, clamp(sampleUV, vec2(0.0), vec2(1.0)), lod).rgb
+        color += sampleScreen(sampleUV, lod, aa)
           * coverage.x * coverage.y * wx * wy / 256.0;
       }
     }
@@ -218,31 +417,40 @@ vec3 screenColor() {
 }
 `;
 
-// The camera half stays in its original transform. Only the cover half rotates.
-const foldShader = `
-uniform float foldAngle;
-vec2 rotateHinge(vec2 p) {
-  float c = cos(foldAngle), s = sin(foldAngle);
-  p.y -= 0.275454;
-  return vec2(c * p.x + s * p.y, -s * p.x + c * p.y + 0.275454);
+for (const [kind, screen] of Object.entries(screens)) {
+  for (const material of [screen.material, screen.bloomMaterial]) {
+    const player = material === screen.bloomMaterial;
+    const inner = kind === 'inner';
+    material.onBeforeCompile = shader => {
+      shader.uniforms.foldAngle = bend;
+      shader.uniforms.uiReferenceEye = { value: uiReferenceEye };
+      if (player) {
+        const { width, height } = material.map.image;
+        shader.uniforms.uiFrame = { value: inner ? innerUIFrame : outerUIFrame };
+        shader.uniforms.uiGradient = { value: new THREE.Vector2(inner ? .5 : 0, inner ? 0 : 1) };
+        shader.uniforms.uiPixel = { value: new THREE.Vector2(1 / width, 1 / height) };
+        if (inner) shader.uniforms.bloomProgress = bloomProgress;
+      } else {
+        shader.uniforms.uiFrame = screen.frame;
+        shader.uniforms.uiGradient = screen.gradient;
+        shader.uniforms.uiPixel = screen.pixel;
+      }
+      shader.fragmentShader = shader.fragmentShader.replace('#include <map_pars_fragment>', `
+        #include <map_pars_fragment>
+        ${inner ? '#define INNER_UI' : ''}
+        ${player ? '#define PLAYER_UI' : ''}
+        ${screenShader}
+      `).replace('#include <map_fragment>', 'diffuseColor.rgb *= screenColor();');
+      shader.vertexShader = `varying vec3 vUIPosition;\n${shader.vertexShader}`;
+      shader.vertexShader = shader.vertexShader.replace('#include <project_vertex>', `
+        vUIPosition = (modelMatrix * vec4(transformed, 1.0)).xyz;
+        #include <project_vertex>
+      `);
+    };
+    material.customProgramCacheKey = () => `projected-screen-${kind}-${player}`;
+  }
 }
-#ifdef FLEXIBLE_SCREEN
-vec4 bendStrip(vec3 p) {
-  float halfWidth = 0.35;
-  if (p.x >= halfWidth) return vec4(p.x, p.z, 1.0, 0.0);
-  if (p.x <= -halfWidth) return vec4(rotateHinge(p.xz), cos(foldAngle), -sin(foldAngle));
-  float t = (p.x + halfWidth) / (2.0 * halfWidth);
-  float t2 = t*t, t3 = t2*t;
-  vec2 a = rotateHinge(vec2(-halfWidth, p.z));
-  vec2 b = vec2(halfWidth, p.z);
-  vec2 ta = 2.0 * halfWidth * vec2(cos(foldAngle), -sin(foldAngle));
-  vec2 tb = vec2(2.0 * halfWidth, 0.0);
-  vec2 point = (2.0*t3-3.0*t2+1.0)*a + (t3-2.0*t2+t)*ta + (-2.0*t3+3.0*t2)*b + (t3-t2)*tb;
-  vec2 tangent = normalize((6.0*t2-6.0*t)*a + (3.0*t2-4.0*t+1.0)*ta + (-6.0*t2+6.0*t)*b + (3.0*t2-2.0*t)*tb);
-  return vec4(point, tangent);
-}
-#endif
-`;
+
 try {
   const model = await new USDLoader().loadAsync('./assets/iPhone_Duo_Render.usdc');
   model.scale.multiplyScalar(100);
@@ -257,7 +465,7 @@ try {
     const moving = ancestor?.name === 'upTUAKvMVkPOMKq';
     const flexible = ['JnJdTkxbQgUtLwU', 'xdyyaajWsatVNxN', 'UXtsBZYlaUvHoEh', 'MvKPXGSdYDVvSpk'].includes(object.name);
     const kind = object.name === 'UXtsBZYlaUvHoEh' ? 'inner' : object.name === 'hhgAIoCGsHXeDPY' ? 'outer' : null;
-    const material = kind ? screens[kind].material : object.material.clone();
+    const material = kind ? screens[kind].bloomMaterial : object.material.clone();
     if (kind) {
       const p = geometry.attributes.position;
       const uv = new Float32Array(p.count * 2);
@@ -267,62 +475,52 @@ try {
       }
       geometry.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
     }
-    if (moving || flexible) {
-      material.onBeforeCompile = shader => {
-        shader.uniforms.foldAngle = bend;
-        if (kind) {
-          shader.uniforms.uiFrame = screens[kind].frame;
-          shader.uniforms.uiGradient = screens[kind].gradient;
-          shader.uniforms.uiReferenceEye = { value: uiReferenceEye };
-          shader.uniforms.uiPixel = screens[kind].pixel;
-          shader.fragmentShader = shader.fragmentShader.replace('#include <map_pars_fragment>', `
-            #include <map_pars_fragment>
-            ${kind === 'inner' ? '#define INNER_UI' : ''}
-            ${screenShader}
-          `).replace('#include <map_fragment>', 'diffuseColor.rgb *= screenColor();');
-          shader.vertexShader = `varying vec3 vUIPosition;\n${shader.vertexShader}`;
-          shader.vertexShader = shader.vertexShader.replace('#include <project_vertex>', `
-            vUIPosition = transformed;
-            #include <project_vertex>
-          `);
-        }
-        shader.vertexShader = `${flexible ? '#define FLEXIBLE_SCREEN\n' : ''}${foldShader}\n${shader.vertexShader}`;
-        shader.vertexShader = shader.vertexShader.replace('#include <begin_vertex>', flexible ? `
-          vec4 folded = bendStrip(position);
-          vec3 transformed = vec3(folded.x, position.y, folded.y);
-        ` : `
-          vec2 folded = rotateHinge(position.xz);
-          vec3 transformed = vec3(folded.x, position.y, folded.y);
-        `);
-        shader.vertexShader = shader.vertexShader.replace('#include <beginnormal_vertex>', `
-          vec3 objectNormal = vec3(normal);
-          ${flexible ? 'vec4 strip = bendStrip(position); float a = atan(-strip.w, strip.z);' : 'float a = foldAngle;'}
-          objectNormal.x = cos(a) * normal.x + sin(a) * normal.z;
-          objectNormal.z = -sin(a) * normal.x + cos(a) * normal.z;
-        `);
-      };
-      material.customProgramCacheKey = () => `${flexible ? 'fold-flexible' : 'fold-cover'}-${kind || 'body'}`;
-    }
     const mesh = new THREE.Mesh(geometry, material);
     mesh.name = object.name;
     mesh.frustumCulled = false;
-    phone.add(mesh);
+    if (kind) screens[kind].mesh = mesh;
+    if (flexible) {
+      foldScreens.push(prepareFlexibleScreen(mesh, hingeDepth));
+      phone.add(mesh);
+    } else if (moving) {
+      mesh.position.z = -hingeDepth;
+      cover.add(mesh);
+    } else {
+      phone.add(mesh);
+    }
     count[flexible ? 'flexible' : moving ? 'moving' : 'fixed']++;
   });
-  console.info('Official model ready', JSON.stringify({ ...count, sourceMeshes: phone.children.length, innerUI: true, outerUI: true, fixedHalf: 'rear camera' }));
-  showDefaultUI();
+  console.info('Official model ready', JSON.stringify({ ...count, sourceMeshes: count.moving + count.fixed + count.flexible, innerUI: true, outerUI: true, fixedHalf: 'rear camera' }));
+  bloomGeometry = addBloomGeometry(phone, bloom, innerUIFrame, innerDepth, hingeDepth);
+  document.querySelector('#artwork-picker').hidden = false;
   document.querySelectorAll('button, input').forEach(element => element.disabled = false);
   ready = true;
-  setAngle(180);
+  setTheme('bloom');
 } catch (error) {
   alert('Unable to load the model. Refresh the page to try again.');
   console.error(error);
 }
 let lastTime = performance.now();
+function renderComparison() {
+  renderer.setScissorTest(false);
+  renderer.clear();
+  renderer.setScissorTest(true);
+  for (const [view, viewCamera, rotation] of [[closedView, closedCamera, Math.PI], [openView, openCamera, 0]]) {
+    const y = height - view.y - view.height;
+    renderer.setViewport(view.x, y, view.width, view.height);
+    renderer.setScissor(view.x, y, view.width, view.height);
+    applyFold(rotation);
+    bloomGeometry.disc.pivot.visible = viewCamera === openCamera;
+    renderer.render(scene, viewCamera);
+  }
+  renderer.setScissorTest(false);
+  renderer.setViewport(0, 0, width, height);
+}
 renderer.setAnimationLoop(now => {
-  const delta = Math.min((now - lastTime) / 1000, .05);
+  const elapsed = Math.max((now - lastTime) / 1000, 0);
+  const delta = Math.min(elapsed, .05);
   lastTime = now;
-  if (ready && playing) {
+  if (ready && foldPlaying) {
     phase = (phase + delta) % 8.6;
     let value;
     if (phase < 1.2) value = 180;
@@ -337,6 +535,21 @@ renderer.setAnimationLoop(now => {
     setAngle(THREE.MathUtils.lerp(transition.from, transition.to, ease));
     if (progress === 1) transition = null;
   }
+  if (ready) {
+    bloom.update(elapsed);
+    bloomProgress.value = bloom.state.progress;
+    if (discAlbumVersion !== bloom.albumVersion) {
+      discAlbumVersion = bloom.albumVersion;
+      bloomGeometry.disc.reset();
+      syncDiscControl();
+    }
+  }
+  if (comparing && closedView && openView) {
+    bloomGeometry.update(delta, openCamera);
+    renderComparison();
+    return;
+  }
   controls.update();
+  if (ready) bloomGeometry.update(delta, camera);
   renderer.render(scene, camera);
 });

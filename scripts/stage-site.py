@@ -11,10 +11,11 @@ if site.exists():
     rmtree(site)
 site.mkdir(parents=True)
 
-for filename in ("index.html", "main.js", "style.css", "ui.js"):
+for filename in ("index.html", "main.js", "fold.js", "style.css", "ui.js"):
     copy2(root / filename, site / filename)
 
 copytree(root / "vendor", site / "vendor")
+copytree(root / "bloom", site / "bloom")
 assets = root / "assets"
 site_assets = site / "assets"
 site_assets.mkdir()
